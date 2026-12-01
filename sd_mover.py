@@ -5,12 +5,14 @@ Runs on Windows, macOS and Linux. Only the standard library is required;
 on Windows, `pystray` + `Pillow` add a system-tray icon.
 """
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
 import queue
 import re
 import shutil
+import stat
 import string
 import subprocess
 import sys
@@ -21,7 +23,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 APP_NAME = "SD Mover"
 APP_ID = "SDMover"
 
@@ -255,7 +257,72 @@ def transfer_file(src, target, mode):
             pass
         raise
     if mode == "move":
+        try:
+            remove_source(src)
+        except OSError as e:
+            raise OSError(f"copied to {target}, but could not delete it from the card: {describe_os_error(e)}") from e
+
+
+def remove_source(src):
+    """Deletes a file from the card, clearing the camera's "protect" (read-only) flag if needed."""
+    try:
         os.remove(src)
+    except PermissionError:
+        mode = os.stat(src).st_mode
+        if mode & stat.S_IWRITE:
+            raise
+        os.chmod(src, mode | stat.S_IWRITE)
+        os.remove(src)
+
+
+def is_write_protect_error(e):
+    return getattr(e, "winerror", None) == 19 or getattr(e, "errno", None) == errno.EROFS
+
+
+def describe_os_error(e):
+    if is_write_protect_error(e):
+        return "the card is write-protected (check the LOCK switch on the card)"
+    return e.strerror or str(e)
+
+
+def check_writable(root):
+    """Returns (True, None) if files can be created/deleted at root, else (False, error)."""
+    probe = Path(root) / f".sdmover-write-test-{os.getpid()}"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True, None
+    except OSError as e:
+        return False, e
+
+
+def clear_write_protection_windows(drive_letter):
+    """Clears software write-protection (disk/partition read-only flags and the
+    StorageDevicePolicies registry policy) for a drive. Asks for admin rights via UAC.
+    Returns (ok, message). Cannot override an SD card's physical lock switch."""
+    letter = drive_letter.rstrip(":\\")[:1].upper()
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$p = Get-Partition -DriveLetter {letter}
+if ($p.IsReadOnly) {{ Set-Partition -DriveLetter {letter} -IsReadOnly $false }}
+$d = $p | Get-Disk
+if ($d.IsReadOnly) {{ Set-Disk -Number $d.Number -IsReadOnly $false }}
+$k = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\StorageDevicePolicies'
+if ((Get-ItemProperty $k -ErrorAction SilentlyContinue).WriteProtect) {{ Set-ItemProperty $k -Name WriteProtect -Value 0 }}
+"""
+    import base64
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    launcher = ("try { $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden "
+                f"-ArgumentList '-NoProfile','-EncodedCommand','{encoded}'; exit $p.ExitCode }} catch {{ exit 1223 }}")
+    try:
+        _run_quiet(["powershell", "-NoProfile", "-Command", launcher], timeout=120)
+        return True, "Software write-protection cleared."
+    except subprocess.CalledProcessError as e:
+        if e.returncode == 1223:
+            return False, "Administrator permission was not granted."
+        return False, f"Could not clear write-protection (code {e.returncode})."
+    except Exception as e:
+        return False, f"Could not clear write-protection: {e}"
 
 
 def run_transfer(opts, files, log=print, progress=None, cancel_event=None):
@@ -532,9 +599,6 @@ class SDMoverApp:
     def __init__(self, root):
         self.root = root
         self.root.title(f"{APP_NAME} {__version__}")
-        scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)  # high-DPI screens
-        self.root.geometry(f"{int(720 * scale)}x{int(760 * scale)}")
-        self.root.minsize(int(560 * scale), int(600 * scale))
         self.tray_icon = None
         self.busy = False
         self.cancel_event = threading.Event()
@@ -565,6 +629,7 @@ class SDMoverApp:
         self.status_var = tk.StringVar(value="Ready.")
 
         self._build_ui()
+        self._fit_to_screen()
 
         self.load_config()
         self.refresh_drives()
@@ -591,69 +656,89 @@ class SDMoverApp:
     def _build_ui(self):
         outer = ttk.Frame(self.root, padding=10)
         outer.pack(fill="both", expand=True)
-        pad = {"padx": 0, "pady": (0, 8)}
+        gap = {"pady": (0, 6)}
 
-        # Source
-        src = ttk.LabelFrame(outer, text="Source card / drive", padding=8)
-        src.pack(fill="x", **pad)
-        self.drive_combo = ttk.Combobox(src, textvariable=self.source_var, state="readonly")
-        self.drive_combo.pack(side="left", fill="x", expand=True)
-        ttk.Button(src, text="Refresh", command=self.refresh_drives).pack(side="left", padx=(8, 0))
-        ttk.Button(src, text="Folder…", command=self.browse_source).pack(side="left", padx=(8, 0))
-
-        # Destination
-        dst = ttk.LabelFrame(outer, text="Photo library (destination)", padding=8)
-        dst.pack(fill="x", **pad)
-        ttk.Entry(dst, textvariable=self.master_dest_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(dst, text="Browse…", command=self.browse_dest).pack(side="left", padx=(8, 0))
-
-        # File types
-        types = ttk.LabelFrame(outer, text="File types", padding=8)
-        types.pack(fill="x", **pad)
-        types.grid_columnconfigure(2, weight=1)
-        rows = [
-            ("RAW", self.raw_enable_var, self.raw_extra_var),
-            ("Images (JPEG, HEIC…)", self.jpg_enable_var, self.image_extra_var),
-            ("Videos", self.video_enable_var, self.video_extra_var),
-        ]
-        for r, (text, enable, extra) in enumerate(rows):
-            ttk.Checkbutton(types, text=text, variable=enable).grid(row=r, column=0, sticky="w", pady=2)
-            ttk.Label(types, text="Extra extensions:").grid(row=r, column=1, sticky="e", padx=(12, 6))
-            ttk.Entry(types, textvariable=extra).grid(row=r, column=2, sticky="ew", pady=2)
-        ttk.Checkbutton(types, text="Everything else", variable=self.other_enable_var).grid(row=3, column=0, sticky="w", pady=2)
-        ttk.Label(types, text="e.g.  hif, braw   (dots optional)", foreground="#777").grid(row=3, column=2, sticky="w")
-
-        # Options
-        opts = ttk.LabelFrame(outer, text="Options", padding=8)
-        opts.pack(fill="x", **pad)
-        mode_row = ttk.Frame(opts)
-        mode_row.pack(fill="x", pady=(0, 4))
-        ttk.Label(mode_row, text="Mode:").pack(side="left")
-        ttk.Radiobutton(mode_row, text="Move (clear the card)", variable=self.op_mode_var, value="move").pack(side="left", padx=(10, 0))
-        ttk.Radiobutton(mode_row, text="Copy (keep files on card)", variable=self.op_mode_var, value="copy").pack(side="left", padx=(10, 0))
-        ttk.Checkbutton(opts, text="Sort into date folders  (YYYY.MM.x / YYYY.MM.DD)", variable=self.organize_date_var).pack(anchor="w")
-        ttk.Checkbutton(opts, text="Eject the card when finished without errors", variable=self.eject_after_var).pack(anchor="w")
-        bg_text = "Keep running in the system tray when closed" if TRAY_OK else "Keep running (minimized) when the window is closed"
-        ttk.Checkbutton(opts, text=bg_text, variable=self.run_bg_var).pack(anchor="w")
-        ttk.Checkbutton(opts, text="Start automatically when I log in", variable=self.autostart_var, command=self.toggle_autostart).pack(anchor="w")
-        if IS_WIN and not TRAY_OK:
-            ttk.Label(opts, text="Tray icon unavailable: pip install pystray Pillow", foreground="#b00").pack(anchor="w", padx=(22, 0))
-
-        # Actions
-        actions = ttk.Frame(outer)
-        actions.pack(fill="x", **pad)
+        # Bottom area (Start, progress, log) is packed FIRST so it always stays visible,
+        # even when the window is shorter than the settings need.
+        bottom = ttk.Frame(outer)
+        bottom.pack(side="bottom", fill="both", expand=True)
+        actions = ttk.Frame(bottom)
+        actions.pack(fill="x", **gap)
         self.start_btn = ttk.Button(actions, text="Start", command=self.start_or_cancel)
         self.start_btn.pack(side="left", fill="x", expand=True, ipady=4)
         ttk.Button(actions, text="Quit", command=self.quit_app).pack(side="left", padx=(8, 0), ipady=4)
-
-        self.progress = ttk.Progressbar(outer, mode="determinate")
+        self.progress = ttk.Progressbar(bottom, mode="determinate")
         self.progress.pack(fill="x")
-        ttk.Label(outer, textvariable=self.status_var).pack(anchor="w", pady=(2, 6))
-
-        log_frame = ttk.LabelFrame(outer, text="Log", padding=4)
+        ttk.Label(bottom, textvariable=self.status_var).pack(anchor="w", pady=(2, 4))
+        log_frame = ttk.LabelFrame(bottom, text="Progress log", padding=4)
         log_frame.pack(fill="both", expand=True)
-        self.log_area = scrolledtext.ScrolledText(log_frame, state="disabled", height=10, wrap="none")
+        self.log_area = scrolledtext.ScrolledText(log_frame, state="disabled", height=8, wrap="none")
         self.log_area.pack(fill="both", expand=True)
+
+        # Source + destination
+        where = ttk.LabelFrame(outer, text="Transfer", padding=8)
+        where.pack(side="top", fill="x", **gap)
+        where.grid_columnconfigure(1, weight=1)
+        ttk.Label(where, text="From card:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.drive_combo = ttk.Combobox(where, textvariable=self.source_var, state="readonly")
+        self.drive_combo.grid(row=0, column=1, sticky="ew", pady=(0, 4))
+        ttk.Button(where, text="Refresh", command=self.refresh_drives).grid(row=0, column=2, padx=(8, 0), pady=(0, 4))
+        ttk.Button(where, text="Folder…", command=self.browse_source).grid(row=0, column=3, padx=(6, 0), pady=(0, 4))
+        ttk.Label(where, text="To library:").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(where, textvariable=self.master_dest_var).grid(row=1, column=1, sticky="ew")
+        ttk.Button(where, text="Browse…", command=self.browse_dest).grid(row=1, column=2, columnspan=2, sticky="ew", padx=(8, 0))
+
+        # File types: two per row
+        types = ttk.LabelFrame(outer, text="File types  (extra extensions: comma-separated, e.g. hif, braw)", padding=8)
+        types.pack(side="top", fill="x", **gap)
+        types.grid_columnconfigure(1, weight=1)
+        types.grid_columnconfigure(3, weight=1)
+        cells = [
+            ("RAW", self.raw_enable_var, self.raw_extra_var),
+            ("Images", self.jpg_enable_var, self.image_extra_var),
+            ("Videos", self.video_enable_var, self.video_extra_var),
+            ("Everything else", self.other_enable_var, None),
+        ]
+        for i, (text, enable, extra) in enumerate(cells):
+            r, c = divmod(i, 2)
+            ttk.Checkbutton(types, text=text, variable=enable).grid(row=r, column=c * 2, sticky="w", pady=2, padx=(0 if c == 0 else 16, 6))
+            if extra is not None:
+                ttk.Entry(types, textvariable=extra, width=12).grid(row=r, column=c * 2 + 1, sticky="ew", pady=2)
+
+        # Options: mode on one line, toggles in a 2x2 grid
+        opts = ttk.LabelFrame(outer, text="Options", padding=8)
+        opts.pack(side="top", fill="x", **gap)
+        mode_row = ttk.Frame(opts)
+        mode_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        ttk.Label(mode_row, text="Mode:").pack(side="left")
+        ttk.Radiobutton(mode_row, text="Move (clear the card)", variable=self.op_mode_var, value="move").pack(side="left", padx=(8, 0))
+        ttk.Radiobutton(mode_row, text="Copy (keep files on card)", variable=self.op_mode_var, value="copy").pack(side="left", padx=(12, 0))
+        bg_text = "Minimize to tray when closed" if TRAY_OK else "Keep running when closed"
+        toggles = [
+            ("Sort into date folders (YYYY.MM.x/YYYY.MM.DD)", self.organize_date_var, None),
+            ("Eject card when finished", self.eject_after_var, None),
+            (bg_text, self.run_bg_var, None),
+            ("Start when I log in", self.autostart_var, self.toggle_autostart),
+        ]
+        for i, (text, var, cmd) in enumerate(toggles):
+            r, c = divmod(i, 2)
+            ttk.Checkbutton(opts, text=text, variable=var, command=cmd).grid(
+                row=r + 1, column=c * 2, columnspan=2 if c == 0 else 1, sticky="w", padx=(0, 16), pady=1)
+        if IS_WIN and not TRAY_OK:
+            ttk.Label(opts, text="Tray icon unavailable: pip install pystray Pillow", foreground="#b00").grid(row=3, column=0, columnspan=3, sticky="w")
+
+    def _fit_to_screen(self):
+        """Opens at a size that fits the screen (taskbar included) with the log visible."""
+        self.root.update_idletasks()
+        scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        req_w, req_h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        w = min(max(req_w, int(720 * scale)), sw - int(40 * scale))
+        h = min(max(req_h, int(640 * scale)), sh - int(110 * scale))  # leave room for taskbar + title bar
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2 - int(30 * scale))
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self.root.minsize(min(req_w, w), min(int(420 * scale), h))
 
     # ---------- Config ----------
     def load_config(self):
@@ -880,6 +965,9 @@ class SDMoverApp:
             messagebox.showerror(APP_NAME, f"Cannot use destination folder:\n{opts.dest_root}\n\n{e}", parent=self.root)
             return
 
+        if opts.mode == "move" and not self.ensure_source_writable(vol, opts):
+            return
+
         if vol.ident:
             self.known_drives.add(vol.ident)
         self.save_config()
@@ -891,6 +979,81 @@ class SDMoverApp:
         self.progress.start(15)
         self.status_var.set("Scanning…")
         threading.Thread(target=self.worker, args=(opts, vol, self.eject_after_var.get()), daemon=True).start()
+
+    def ensure_source_writable(self, vol, opts):
+        """Move mode needs to delete files from the card. Returns True to continue
+        (possibly after switching opts.mode to "copy"), False to abort."""
+        ok, err = check_writable(vol.path)
+        if ok:
+            return True
+        self.log(f"[WARN] {vol.path} is read-only: {describe_os_error(err)}")
+        can_clear = IS_WIN and vol.kind != "Folder"
+        message = (
+            f"{vol.path} is write-protected, so files can be copied off it but not removed.\n\n"
+            "Most often this is the small LOCK switch on the side of the SD card "
+            "(or its microSD adapter). Slide it up, away from LOCK, then take the card "
+            "out and put it back in. No software can override that switch.\n\n"
+            + ("If the switch is already unlocked, Windows may have the drive marked read-only; "
+               "SD Mover can try to clear that (needs administrator permission).\n\n" if can_clear else "")
+            + "What do you want to do?"
+        )
+        choices = ["Copy instead", "Cancel"]
+        if can_clear:
+            choices.insert(1, "Remove protection")
+        choice = self.ask_choice("Card is write-protected", message, choices)
+        if choice == "Copy instead":
+            opts.mode = "copy"
+            self.log("Continuing in Copy mode; files stay on the card.")
+            return True
+        if choice == "Remove protection":
+            self.status_var.set("Clearing write-protection…")
+            self.root.update_idletasks()
+            cleared, note = clear_write_protection_windows(vol.path)
+            self.log(f"[PROTECT] {note}")
+            ok, err = check_writable(vol.path)
+            if ok:
+                self.status_var.set("Write-protection cleared.")
+                return True
+            self.status_var.set("Ready.")
+            messagebox.showwarning(
+                APP_NAME,
+                f"{vol.path} is still write-protected.\n\n"
+                "This is the physical LOCK switch on the card or adapter. Slide it to the unlocked "
+                "position and re-insert the card, or choose Copy mode.",
+                parent=self.root)
+        return False
+
+    def ask_choice(self, title, message, choices):
+        """Modal dialog with one button per choice. Returns the chosen label (or None)."""
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.transient(self.root)
+        win.resizable(False, False)
+        result = {"value": None}
+        frame = ttk.Frame(win, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=message, wraplength=440, justify="left").pack(anchor="w")
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor="e", pady=(16, 0))
+
+        def pick(value):
+            result["value"] = value
+            win.destroy()
+
+        for i, label in enumerate(choices):
+            b = ttk.Button(buttons, text=label, command=lambda v=label: pick(v))
+            b.pack(side="left", padx=(8 if i else 0, 0))
+            if i == 0:
+                b.focus_set()
+        win.protocol("WM_DELETE_WINDOW", lambda: pick(None))
+        win.bind("<Escape>", lambda _e: pick(None))
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 3
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        win.grab_set()
+        self.root.wait_window(win)
+        return result["value"]
 
     def worker(self, opts, vol, eject_after):
         summary = TransferSummary()

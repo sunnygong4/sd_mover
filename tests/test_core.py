@@ -107,3 +107,23 @@ def test_validate_paths(tmp_path):
 def test_list_volumes_does_not_crash():
     vols = m.list_volumes()
     assert all(v.path and v.display for v in vols)
+
+
+def test_move_clears_camera_protect_flag(tmp_path):
+    import stat
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    f = make(src / "PROTECTED.CR3", b"keep me")
+    os.chmod(f, stat.S_IREAD)  # what a camera's "Protect image" does
+    o = opts(src, dest, mode="move", organize=False)
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert (s.processed, s.errors) == (1, 0)
+    assert not f.exists() and (dest / "PROTECTED.CR3").read_bytes() == b"keep me"
+
+
+def test_check_writable_and_error_text(tmp_path):
+    ok, err = m.check_writable(tmp_path)
+    assert ok and err is None and not list(tmp_path.iterdir())
+    e = OSError(30, "Read-only file system")
+    e.errno = 30
+    assert m.is_write_protect_error(e)
+    assert "LOCK" in m.describe_os_error(e)

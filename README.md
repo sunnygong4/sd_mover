@@ -27,6 +27,7 @@ Intel Macs and other platforms can [run from source](#run-from-source).
 - **Safe transfers**: each file is written to a temporary name and only renamed into place once complete. In Move mode the card copy is deleted only after the library copy is verified, so pulling the card mid-transfer never leaves half a photo behind.
 - **Progress, cancel and free-space check** before anything is written.
 - **Eject when finished** if the run had no errors.
+- **Write-protection help**: before a Move, SD Mover checks the card can be written. If not, it explains the card's LOCK switch and offers to copy instead or (Windows) clear a software read-only flag. Files marked "protected" in the camera are unprotected automatically when moved.
 - **Runs in the background**: the Windows system tray, or minimized on macOS/Linux, waiting for your next card. Can start automatically at login.
 - Camera and OS clutter (`System Volume Information`, `.Spotlight-V100`, `._` files…) is ignored.
 
