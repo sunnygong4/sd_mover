@@ -17,6 +17,7 @@ import string
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -325,15 +326,25 @@ if ((Get-ItemProperty $k -ErrorAction SilentlyContinue).WriteProtect) {{ Set-Ite
         return False, f"Could not clear write-protection: {e}"
 
 
-def run_transfer(opts, files, log=print, progress=None, cancel_event=None):
-    """Transfers `files` according to opts. Returns a TransferSummary."""
+def run_transfer(opts, files, log=print, progress=None, cancel_event=None, pause_event=None):
+    """Transfers `files` according to opts. Returns a TransferSummary.
+
+    While pause_event is set the transfer waits before starting the next file
+    (the file in progress always finishes, so nothing is left half-copied)."""
     summary = TransferSummary()
     total = len(files)
     verb = "MOVE" if opts.mode == "move" else "COPY"
+    cancelled = lambda: cancel_event is not None and cancel_event.is_set()
     for index, file_path in enumerate(files, 1):
-        if cancel_event is not None and cancel_event.is_set():
+        if pause_event is not None and pause_event.is_set() and not cancelled():
+            log(f"Paused after {index - 1} of {total} files.")
+            while pause_event.is_set() and not cancelled():
+                time.sleep(0.1)
+            if not cancelled():
+                log("Resumed.")
+        if cancelled():
             summary.cancelled = True
-            log("Cancelled by user.")
+            log("Stopped by user.")
             break
         name = file_path.name
         try:
@@ -602,6 +613,8 @@ class SDMoverApp:
         self.tray_icon = None
         self.busy = False
         self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.progress_text = ""
         self.events = queue.Queue()
         self.volumes = {}              # display string -> Volume
         self.last_seen_drives = None   # ids currently plugged in (None = first poll)
@@ -664,8 +677,10 @@ class SDMoverApp:
         bottom.pack(side="bottom", fill="both", expand=True)
         actions = ttk.Frame(bottom)
         actions.pack(fill="x", **gap)
-        self.start_btn = ttk.Button(actions, text="Start", command=self.start_or_cancel)
+        self.start_btn = ttk.Button(actions, text="Start", command=self.start_or_pause)
         self.start_btn.pack(side="left", fill="x", expand=True, ipady=4)
+        self.stop_btn = ttk.Button(actions, text="Stop", command=self.stop_operation, state="disabled")
+        self.stop_btn.pack(side="left", padx=(8, 0), ipady=4)
         ttk.Button(actions, text="Quit", command=self.quit_app).pack(side="left", padx=(8, 0), ipady=4)
         self.progress = ttk.Progressbar(bottom, mode="determinate")
         self.progress.pack(fill="x")
@@ -905,7 +920,11 @@ class SDMoverApp:
                 elif kind == "progress":
                     done, total = args
                     self.progress.config(maximum=max(total, 1), value=done)
-                    self.status_var.set(f"{done} / {total} files")
+                    self.progress_text = f"{done} / {total} files"
+                    if self.pause_event.is_set():
+                        self.status_var.set(f"Paused — {self.progress_text}. Press Resume to continue.")
+                    else:
+                        self.status_var.set(self.progress_text)
                 elif kind == "done":
                     self.on_finished(*args)
         except queue.Empty:
@@ -913,12 +932,26 @@ class SDMoverApp:
         self.root.after(100, self.process_events)
 
     # ---------- Running ----------
-    def start_or_cancel(self):
+    def start_or_pause(self):
+        """Start when idle; while running the same button toggles Pause / Resume."""
+        if not self.busy:
+            self.start_operation()
+        elif self.pause_event.is_set():
+            self.pause_event.clear()
+            self.start_btn.config(text="Pause")
+            self.status_var.set(self.progress_text or "Resuming…")
+        else:
+            self.pause_event.set()
+            self.start_btn.config(text="Resume")
+            self.status_var.set(f"Paused — {self.progress_text}. Press Resume to continue."
+                                if self.progress_text else "Pausing…")
+
+    def stop_operation(self):
         if self.busy:
             self.cancel_event.set()
-            self.start_btn.config(text="Cancelling…", state="disabled")
-        else:
-            self.start_operation()
+            self.pause_event.clear()
+            self.start_btn.config(text="Stopping…", state="disabled")
+            self.stop_btn.config(state="disabled")
 
     def build_options(self, vol):
         include = set()
@@ -974,7 +1007,10 @@ class SDMoverApp:
 
         self.busy = True
         self.cancel_event.clear()
-        self.start_btn.config(text="Cancel")
+        self.pause_event.clear()
+        self.progress_text = ""
+        self.start_btn.config(text="Pause")
+        self.stop_btn.config(state="normal")
         self.progress.config(value=0, mode="indeterminate")
         self.progress.start(15)
         self.status_var.set("Scanning…")
@@ -1080,7 +1116,7 @@ class SDMoverApp:
                 summary = run_transfer(
                     opts, files, log=self.log,
                     progress=lambda d, t: self.events.put(("progress", d, t)),
-                    cancel_event=self.cancel_event)
+                    cancel_event=self.cancel_event, pause_event=self.pause_event)
             if self.cancel_event.is_set():
                 summary.cancelled = True
 
@@ -1100,10 +1136,12 @@ class SDMoverApp:
 
     def on_finished(self, summary, verb, eject_note):
         self.busy = False
+        self.pause_event.clear()
         self.progress.stop()
         self.progress.config(mode="determinate")
         self.start_btn.config(text="Start", state="normal")
-        state = "Cancelled" if summary.cancelled else "Done"
+        self.stop_btn.config(state="disabled")
+        state = "Stopped" if summary.cancelled else "Done"
         past = "Moved" if verb == "Moving" else "Copied"
         line = (f"{state}. {past}: {summary.processed} ({format_bytes(summary.bytes_done)}), "
                 f"skipped: {summary.skipped}, errors: {summary.errors}")

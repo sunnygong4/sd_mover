@@ -25,7 +25,7 @@ Intel Macs and other platforms can [run from source](#run-from-source).
 - **File type filters**: RAW (CR3, ARW, NEF, RAF, DNG and ~25 more), images, videos and "everything else", plus your own extra extensions.
 - **No duplicates**: a file that already exists in the library (same name, size and content fingerprint) is skipped; a different file with the same name is saved as `name (1).ext`.
 - **Safe transfers**: each file is written to a temporary name and only renamed into place once complete. In Move mode the card copy is deleted only after the library copy is verified, so pulling the card mid-transfer never leaves half a photo behind.
-- **Progress, cancel and free-space check** before anything is written.
+- **Progress, Pause/Resume, Stop** and a free-space check before anything is written. Pause takes effect after the current file, so nothing is left half-copied.
 - **Eject when finished** if the run had no errors.
 - **Write-protection help**: before a Move, SD Mover checks the card can be written. If not, it explains the card's LOCK switch and offers to copy instead or (Windows) clear a software read-only flag. Files marked "protected" in the camera are unprotected automatically when moved.
 - **Runs in the background**: the Windows system tray, or minimized on macOS/Linux, waiting for your next card. Can start automatically at login.
@@ -36,7 +36,7 @@ Intel Macs and other platforms can [run from source](#run-from-source).
 1. Pick the **source** card (or **Folder…** for any directory).
 2. Pick your **photo library** folder. It's remembered.
 3. Choose file types, **Move** or **Copy**, and options.
-4. Click **Start**. Watch the progress bar and log; click **Cancel** at any time.
+4. Click **Start**. Watch the progress bar and log; press **Pause** (press again to **Resume**) or **Stop** at any time.
 
 Settings are stored per user:
 

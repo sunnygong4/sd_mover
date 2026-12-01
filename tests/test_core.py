@@ -127,3 +127,34 @@ def test_check_writable_and_error_text(tmp_path):
     e.errno = 30
     assert m.is_write_protect_error(e)
     assert "LOCK" in m.describe_os_error(e)
+
+
+def test_pause_waits_then_resumes(tmp_path):
+    import time
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    for i in range(3):
+        make(src / f"{i}.jpg", str(i).encode())
+    o = opts(src, dest, organize=False)
+    pause = threading.Event()
+    pause.set()
+    result = {}
+    t = threading.Thread(target=lambda: result.update(s=m.run_transfer(
+        o, m.scan_source(o), log=lambda *_: None, pause_event=pause)))
+    t.start()
+    time.sleep(0.4)
+    assert t.is_alive() and not dest.exists()  # nothing copied while paused
+    pause.clear()
+    t.join(5)
+    assert result["s"].processed == 3
+
+
+def test_stop_while_paused(tmp_path):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    make(src / "a.jpg", b"a")
+    o = opts(src, dest, organize=False)
+    pause, cancel = threading.Event(), threading.Event()
+    pause.set()
+    t = threading.Timer(0.3, cancel.set)
+    t.start()
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None, cancel_event=cancel, pause_event=pause)
+    assert s.cancelled and s.processed == 0
