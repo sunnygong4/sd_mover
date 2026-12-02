@@ -666,7 +666,7 @@ def acquire_single_instance():
 class SDMoverApp:
     def __init__(self, root):
         self.root = root
-        self.root.title(f"{APP_NAME} {__version__}")
+        self.root.title(f"SD Card Mover & Sorter {__version__}")
         self.tray_icon = None
         self.busy = False
         self.cancel_event = threading.Event()
@@ -726,85 +726,93 @@ class SDMoverApp:
             pass
 
     def _build_ui(self):
-        outer = ttk.Frame(self.root, padding=10)
-        outer.pack(fill="both", expand=True)
-        gap = {"pady": (0, 6)}
+        """Classic layout on a grid: when the window is shorter than ideal, only the
+        log shrinks (it is the one row with weight), so every option and button
+        stays on screen."""
+        root = self.root
+        pad_opts = {'padx': 10, 'pady': 5}
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(5, weight=1)
+        place = lambda w, row, **kw: w.grid(row=row, column=0, sticky=kw.pop("sticky", "ew"), padx=10, pady=5)
+        title_font = ("Arial", 10, "bold")
 
-        # Bottom area (Start, progress, log) is packed FIRST so it always stays visible,
-        # even when the window is shorter than the settings need.
-        bottom = ttk.Frame(outer)
-        bottom.pack(side="bottom", fill="both", expand=True)
-        actions = ttk.Frame(bottom)
-        actions.pack(fill="x", **gap)
-        self.start_btn = ttk.Button(actions, text="Start", command=self.start_or_pause)
-        self.start_btn.pack(side="left", fill="x", expand=True, ipady=4)
-        self.stop_btn = ttk.Button(actions, text="Stop", command=self.stop_operation, state="disabled")
-        self.stop_btn.pack(side="left", padx=(8, 0), ipady=4)
-        ttk.Button(actions, text="Quit", command=self.quit_app).pack(side="left", padx=(8, 0), ipady=4)
-        self.progress = ttk.Progressbar(bottom, mode="determinate")
-        self.progress.pack(fill="x")
-        ttk.Label(bottom, textvariable=self.status_var).pack(anchor="w", pady=(2, 4))
-        log_frame = ttk.LabelFrame(bottom, text="Progress log", padding=4)
-        log_frame.pack(fill="both", expand=True)
-        self.log_area = scrolledtext.ScrolledText(log_frame, state="disabled", height=8, wrap="none")
+        # Log / Progress (row 5, the only row that shrinks)
+        log_frame = tk.LabelFrame(root, text="Log / Progress")
+        place(log_frame, 5, sticky="nsew")
+        self.progress = ttk.Progressbar(log_frame, mode="determinate")
+        self.progress.pack(fill="x", padx=5, pady=(5, 0))
+        tk.Label(log_frame, textvariable=self.status_var, anchor="w").pack(fill="x", padx=5)
+        self.log_area = scrolledtext.ScrolledText(log_frame, state="disabled", height=8)
         self.log_area.pack(fill="both", expand=True)
 
-        # Source + destination
-        where = ttk.LabelFrame(outer, text="Transfer", padding=8)
-        where.pack(side="top", fill="x", **gap)
-        where.grid_columnconfigure(1, weight=1)
-        ttk.Label(where, text="From card:").grid(row=0, column=0, sticky="w", padx=(0, 8))
-        self.drive_combo = ttk.Combobox(where, textvariable=self.source_var, state="readonly")
-        self.drive_combo.grid(row=0, column=1, sticky="ew", pady=(0, 4))
-        ttk.Button(where, text="Refresh", command=self.refresh_drives).grid(row=0, column=2, padx=(8, 0), pady=(0, 4))
-        ttk.Button(where, text="Folder…", command=self.browse_source).grid(row=0, column=3, padx=(6, 0), pady=(0, 4))
-        ttk.Label(where, text="To library:").grid(row=1, column=0, sticky="w", padx=(0, 8))
-        ttk.Entry(where, textvariable=self.master_dest_var).grid(row=1, column=1, sticky="ew")
-        ttk.Button(where, text="Browse…", command=self.browse_dest).grid(row=1, column=2, columnspan=2, sticky="ew", padx=(8, 0))
+        # Action buttons (row 4)
+        btn_frame = tk.Frame(root)
+        place(btn_frame, 4)
+        self.start_btn = tk.Button(btn_frame, text="START OPERATION", bg="#dddddd", font=("Arial", 11, "bold"),
+                                   command=self.start_or_pause)
+        self.start_btn.pack(side="left", fill="x", expand=True, ipady=5)
+        tk.Button(btn_frame, text="EXIT APP", bg="#ffcccc", font=("Arial", 9, "bold"),
+                  command=self.quit_app).pack(side="right", padx=(5, 0), ipadx=10, ipady=5)
+        self.stop_btn = tk.Button(btn_frame, text="STOP", font=("Arial", 9, "bold"),
+                                  command=self.stop_operation, state="disabled")
+        self.stop_btn.pack(side="right", padx=(5, 0), ipadx=10, ipady=5)
 
-        # File types: two per row
-        types = ttk.LabelFrame(outer, text="File types  (extra extensions: comma-separated, e.g. hif, braw)", padding=8)
-        types.pack(side="top", fill="x", **gap)
-        types.grid_columnconfigure(1, weight=1)
-        types.grid_columnconfigure(3, weight=1)
-        cells = [
-            ("RAW", self.raw_enable_var, self.raw_extra_var),
-            ("Images", self.jpg_enable_var, self.image_extra_var),
-            ("Videos", self.video_enable_var, self.video_extra_var),
-            ("Everything else", self.other_enable_var, None),
-        ]
-        for i, (text, enable, extra) in enumerate(cells):
-            r, c = divmod(i, 2)
-            ttk.Checkbutton(types, text=text, variable=enable).grid(row=r, column=c * 2, sticky="w", pady=2, padx=(0 if c == 0 else 16, 6))
-            if extra is not None:
-                ttk.Entry(types, textvariable=extra, width=12).grid(row=r, column=c * 2 + 1, sticky="ew", pady=2)
+        # Source Drive Selection
+        src_frame = tk.LabelFrame(root, text="Select Source Drive", font=title_font)
+        place(src_frame, 0)
+        self.drive_combo = ttk.Combobox(src_frame, textvariable=self.source_var, state="readonly", width=40)
+        self.drive_combo.pack(side="left", fill="x", expand=True, padx=5, pady=5)
+        tk.Button(src_frame, text="Refresh Drives", command=self.refresh_drives).pack(side="right", padx=5, pady=5)
 
-        # Options: mode on one line, toggles in a 2x2 grid
-        opts = ttk.LabelFrame(outer, text="Options", padding=8)
-        opts.pack(side="top", fill="x", **gap)
-        mode_row = ttk.Frame(opts)
-        mode_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
-        ttk.Label(mode_row, text="Mode:").pack(side="left")
-        ttk.Radiobutton(mode_row, text="Move (clear the card)", variable=self.op_mode_var, value="move",
-                        command=self.update_mode_widgets).pack(side="left", padx=(8, 0))
-        ttk.Radiobutton(mode_row, text="Copy (keep files on card)", variable=self.op_mode_var, value="copy",
-                        command=self.update_mode_widgets).pack(side="left", padx=(12, 0))
-        self.delete_dups_check = ttk.Checkbutton(
-            mode_row, text="Also delete card files already in library", variable=self.delete_dups_var)
-        self.delete_dups_check.pack(side="left", padx=(20, 0))
-        bg_text = "Minimize to tray when closed" if TRAY_OK else "Keep running when closed"
-        toggles = [
-            ("Sort into date folders (YYYY.MM.x/YYYY.MM.DD)", self.organize_date_var, None),
-            ("Eject card when finished", self.eject_after_var, None),
-            (bg_text, self.run_bg_var, None),
-            ("Start when I log in", self.autostart_var, self.toggle_autostart),
+        # Destination (Master)
+        dst_frame = tk.LabelFrame(root, text="Your Photos folder (Destination)", font=title_font)
+        place(dst_frame, 1)
+        tk.Entry(dst_frame, textvariable=self.master_dest_var).pack(side="left", fill="x", expand=True, **pad_opts)
+        tk.Button(dst_frame, text="Browse...", command=self.browse_dest).pack(side="right", **pad_opts)
+
+        # File Types
+        type_frame = tk.LabelFrame(root, text="File Types to Move", font=title_font)
+        place(type_frame, 2)
+        type_frame.grid_columnconfigure(2, weight=1)
+        tk.Label(type_frame, text="Add extra formats as comma-separated extensions. Dots are optional.",
+                 font=("Arial", 8), fg="#555555").grid(row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(4, 2))
+        rows = [
+            ("RAW Files", self.raw_enable_var, self.raw_extra_var),
+            ("JPEG/IMG Files", self.jpg_enable_var, self.image_extra_var),
+            ("Video Files", self.video_enable_var, self.video_extra_var),
         ]
-        for i, (text, var, cmd) in enumerate(toggles):
-            r, c = divmod(i, 2)
-            ttk.Checkbutton(opts, text=text, variable=var, command=cmd).grid(
-                row=r + 1, column=c * 2, columnspan=2 if c == 0 else 1, sticky="w", padx=(0, 16), pady=1)
+        for r, (text, enable, extra) in enumerate(rows, start=1):
+            tk.Checkbutton(type_frame, text=text, variable=enable).grid(row=r, column=0, sticky="w", padx=10, pady=2)
+            tk.Label(type_frame, text="Extra:").grid(row=r, column=1, sticky="e", padx=(0, 5), pady=2)
+            tk.Entry(type_frame, textvariable=extra).grid(row=r, column=2, sticky="ew", padx=(0, 10), pady=2)
+        tk.Checkbutton(type_frame, text="Other Files", variable=self.other_enable_var).grid(
+            row=4, column=0, sticky="w", padx=10, pady=(2, 8))
+
+        # Options
+        opt_frame = tk.LabelFrame(root, text="Options", font=title_font)
+        place(opt_frame, 3)
+        op_subframe = tk.Frame(opt_frame)
+        op_subframe.pack(fill="x", padx=5, pady=2)
+        tk.Label(op_subframe, text="Operation Mode:", font=("Arial", 9, "bold")).pack(side="left")
+        tk.Radiobutton(op_subframe, text="Cut (Move)", variable=self.op_mode_var, value="move",
+                       command=self.update_mode_widgets).pack(side="left", padx=10)
+        tk.Radiobutton(op_subframe, text="Copy", variable=self.op_mode_var, value="copy",
+                       command=self.update_mode_widgets).pack(side="left", padx=10)
+        self.delete_dups_check = tk.Checkbutton(
+            opt_frame, text="Cut: also delete card files that are already in the destination",
+            variable=self.delete_dups_var)
+        self.delete_dups_check.pack(anchor="w", padx=10)
+        tk.Checkbutton(opt_frame, text="Organize into Date Folders (YYYY.MM.x/YYYY.MM.DD)",
+                       variable=self.organize_date_var).pack(anchor="w", padx=10)
+        tk.Checkbutton(opt_frame, text="Eject source card after successful operation",
+                       variable=self.eject_after_var).pack(anchor="w", padx=10)
+        tk.Checkbutton(opt_frame, text="Run in Background (Minimize to Tray)" if TRAY_OK else "Run in Background (Minimize)",
+                       variable=self.run_bg_var).pack(anchor="w", padx=10)
         if IS_WIN and not TRAY_OK:
-            ttk.Label(opts, text="Tray icon unavailable: pip install pystray Pillow", foreground="#b00").grid(row=3, column=0, columnspan=3, sticky="w")
+            tk.Label(opt_frame, text="(Install 'pystray' and 'Pillow' for Tray Icon)", fg="red",
+                     font=("Arial", 8)).pack(anchor="w", padx=28)
+        tk.Checkbutton(opt_frame, text="Run at Startup (Auto-Start)", variable=self.autostart_var,
+                       command=self.toggle_autostart).pack(anchor="w", padx=10, pady=(0, 4))
 
     def _fit_to_screen(self):
         """Opens at a size that fits the screen (taskbar included) with the log visible."""
@@ -817,7 +825,9 @@ class SDMoverApp:
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2 - int(30 * scale))
         self.root.geometry(f"{w}x{h}+{x}+{y}")
-        self.root.minsize(min(req_w, w), min(int(420 * scale), h))
+        # Never let the window get so short that the log disappears entirely.
+        log_min = req_h - self.log_area.winfo_reqheight() + int(60 * scale)
+        self.root.minsize(min(req_w, w), min(log_min, h))
 
     # ---------- Config ----------
     def load_config(self):
@@ -944,16 +954,6 @@ class SDMoverApp:
             return Volume(choice, os.path.basename(choice.rstrip("/\\")), "Folder", None)
         return None
 
-    def browse_source(self):
-        d = filedialog.askdirectory(title="Choose a source folder", parent=self.root)
-        if d:
-            d = os.path.normpath(d)
-            values = list(self.drive_combo["values"])
-            if d not in values:
-                values.append(d)
-                self.drive_combo["values"] = values
-            self.drive_combo.set(d)
-
     def browse_dest(self):
         d = filedialog.askdirectory(title="Choose your photo library folder", parent=self.root,
                                     initialdir=self.master_dest_var.get() or None)
@@ -1004,11 +1004,11 @@ class SDMoverApp:
             self.start_operation()
         elif self.pause_event.is_set():
             self.pause_event.clear()
-            self.start_btn.config(text="Pause")
+            self.start_btn.config(text="PAUSE (processing...)")
             self.status_var.set(self.progress_text or "Resuming…")
         else:
             self.pause_event.set()
-            self.start_btn.config(text="Resume")
+            self.start_btn.config(text="RESUME")
             self.status_var.set(f"Paused — {self.progress_text}. Press Resume to continue."
                                 if self.progress_text else "Pausing…")
 
@@ -1016,7 +1016,7 @@ class SDMoverApp:
         if self.busy:
             self.cancel_event.set()
             self.pause_event.clear()
-            self.start_btn.config(text="Stopping…", state="disabled")
+            self.start_btn.config(text="STOPPING...", state="disabled")
             self.stop_btn.config(state="disabled")
 
     def build_options(self, vol):
@@ -1079,7 +1079,7 @@ class SDMoverApp:
         self.cancel_event.clear()
         self.pause_event.clear()
         self.progress_text = ""
-        self.start_btn.config(text="Pause")
+        self.start_btn.config(text="PAUSE (processing...)")
         self.stop_btn.config(state="normal")
         self.progress.config(value=0, mode="indeterminate")
         self.progress.start(15)
@@ -1209,7 +1209,7 @@ class SDMoverApp:
         self.pause_event.clear()
         self.progress.stop()
         self.progress.config(mode="determinate")
-        self.start_btn.config(text="Start", state="normal")
+        self.start_btn.config(text="START OPERATION", state="normal")
         self.stop_btn.config(state="disabled")
         state = "Stopped" if summary.cancelled else "Done"
         past = "Moved" if verb == "Moving" else "Copied"

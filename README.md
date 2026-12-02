@@ -23,7 +23,7 @@ Intel Macs and other platforms can [run from source](#run-from-source).
 - **Card detection**: lists SD cards and USB drives and updates as you plug them in. Cards you've used before trigger a "Start now?" prompt automatically.
 - **Date sorting** (optional): files go to `Library/2026.03.x/2026.03.07/` based on the capture timestamp the camera wrote.
 - **File type filters**: RAW (CR3, ARW, NEF, RAF, DNG and ~25 more), images, videos and "everything else", plus your own extra extensions.
-- **No duplicates**: a file that already exists in the library (same name, size and content fingerprint) is skipped; a different file with the same name is saved as `name (1).ext`. In Move mode, tick **Also delete card files already in library** to clear those leftovers off the card too (each one is compared byte-for-byte first).
+- **No duplicates**: a file that already exists in the library (same name, size and content fingerprint) is skipped; a different file with the same name is saved as `name (1).ext`. In Move mode, tick **Cut: also delete card files that are already in the destination** to clear those leftovers off the card too (each one is compared byte-for-byte first).
 - **Safe transfers**: each file is written to a temporary name and only renamed into place once complete. In Move mode the card copy is deleted only after the library copy is verified, so pulling the card mid-transfer never leaves half a photo behind.
 - **Progress, Pause/Resume, Stop** and a free-space check before anything is written. Pause takes effect after the current file, so nothing is left half-copied.
 - **Eject when finished** if the run had no errors.
@@ -33,10 +33,10 @@ Intel Macs and other platforms can [run from source](#run-from-source).
 
 ## Usage
 
-1. Pick the **source** card (or **Folder…** for any directory).
+1. Pick the **source** card.
 2. Pick your **photo library** folder. It's remembered.
 3. Choose file types, **Move** or **Copy**, and options.
-4. Click **Start**. Watch the progress bar and log; press **Pause** (press again to **Resume**) or **Stop** at any time.
+4. Click **START OPERATION**. Watch the progress bar and log; press the same button to **PAUSE** (again to **RESUME**), or **STOP** at any time.
 
 Settings are stored per user:
 
