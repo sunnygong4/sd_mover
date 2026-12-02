@@ -158,3 +158,62 @@ def test_stop_while_paused(tmp_path):
     t.start()
     s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None, cancel_event=cancel, pause_event=pause)
     assert s.cancelled and s.processed == 0
+
+
+def test_move_deletes_duplicates_only_when_enabled(tmp_path):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    dup = make(src / "dup.cr3", b"same bytes")
+    make(dest / "dup.cr3", b"same bytes")
+    o = opts(src, dest, mode="move", organize=False)
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert dup.exists() and s.duplicates_deleted == 0  # off by default
+    o.delete_duplicates = True
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert not dup.exists() and s.duplicates_deleted == 1
+    assert (dest / "dup.cr3").read_bytes() == b"same bytes"
+
+
+def test_delete_duplicates_never_in_copy_mode(tmp_path):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    dup = make(src / "dup.cr3", b"same")
+    make(dest / "dup.cr3", b"same")
+    o = opts(src, dest, mode="copy", organize=False, delete_duplicates=True)
+    m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert dup.exists()
+
+
+def test_duplicate_kept_if_full_compare_differs(tmp_path, monkeypatch):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    f = make(src / "x.cr3", b"AAAA")
+    make(dest / "x.cr3", b"AAAA")
+    monkeypatch.setattr(m, "files_equal_full", lambda a, b: False)
+    o = opts(src, dest, mode="move", organize=False, delete_duplicates=True)
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert f.exists() and s.duplicates_deleted == 0
+
+
+def test_write_protected_card_switches_to_copy(tmp_path, monkeypatch):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    for i in range(4):
+        make(src / f"{i}.jpg", str(i).encode())
+    calls = []
+
+    def locked(path):
+        calls.append(path)
+        e = OSError(13, "The media is write protected")
+        e.errno = errno.EROFS
+        raise e
+
+    import errno
+
+    def no_rename(*a):  # card and library are different drives in real life
+        raise OSError("cross-device")
+    monkeypatch.setattr(m.os, "rename", no_rename)
+    monkeypatch.setattr(m, "remove_source", locked)
+    logs = []
+    o = opts(src, dest, mode="move", organize=False)
+    s = m.run_transfer(o, m.scan_source(o), log=logs.append)
+    assert (s.processed, s.errors, s.left_on_card) == (4, 0, 1)
+    assert s.write_protected and len(calls) == 1  # stopped trying to delete after the first refusal
+    assert len(list(dest.iterdir())) == 4 and len(list(src.iterdir())) == 4
+    assert sum("write-protected" in l for l in logs) == 1

@@ -156,6 +156,8 @@ class TransferOptions:
     raw_exts: set = field(default_factory=lambda: set(RAW_EXTS))
     image_exts: set = field(default_factory=lambda: set(IMAGE_EXTS))
     video_exts: set = field(default_factory=lambda: set(VIDEO_EXTS))
+    # Move mode: also delete card files that are already in the library (verified byte-for-byte)
+    delete_duplicates: bool = False
 
     def category(self, path):
         ext = Path(path).suffix.lower()
@@ -175,6 +177,31 @@ class TransferSummary:
     errors: int = 0
     bytes_done: int = 0
     cancelled: bool = False
+    duplicates_deleted: int = 0   # already in library -> removed from card
+    left_on_card: int = 0         # copied, but the card refused the delete
+    write_protected: bool = False
+
+
+class CardDeleteError(OSError):
+    """The file reached the library, but removing it from the card failed."""
+    def __init__(self, target, cause):
+        super().__init__(f"copied to {target}, but could not delete it from the card: {describe_os_error(cause)}")
+        self.target = target
+        self.cause = cause
+
+
+def files_equal_full(a, b, chunk=4 * 1024 * 1024):
+    """Byte-for-byte comparison. Used before deleting anything from the card."""
+    a, b = Path(a), Path(b)
+    if a.stat().st_size != b.stat().st_size:
+        return False
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        while True:
+            ca, cb = fa.read(chunk), fb.read(chunk)
+            if ca != cb:
+                return False
+            if not ca:
+                return True
 
 
 def validate_paths(src_root, dest_root):
@@ -261,7 +288,7 @@ def transfer_file(src, target, mode):
         try:
             remove_source(src)
         except OSError as e:
-            raise OSError(f"copied to {target}, but could not delete it from the card: {describe_os_error(e)}") from e
+            raise CardDeleteError(target, e) from e
 
 
 def remove_source(src):
@@ -333,8 +360,16 @@ def run_transfer(opts, files, log=print, progress=None, cancel_event=None, pause
     (the file in progress always finishes, so nothing is left half-copied)."""
     summary = TransferSummary()
     total = len(files)
-    verb = "MOVE" if opts.mode == "move" else "COPY"
+    mode = opts.mode
     cancelled = lambda: cancel_event is not None and cancel_event.is_set()
+
+    def card_turned_read_only(e):
+        nonlocal mode
+        summary.write_protected = True
+        mode = "copy"
+        log(f"[WARN] The card is write-protected ({describe_os_error(e)}). "
+            "Continuing as Copy: files go to the library but stay on the card.")
+
     for index, file_path in enumerate(files, 1):
         if pause_event is not None and pause_event.is_set() and not cancelled():
             log(f"Paused after {index - 1} of {total} files.")
@@ -354,12 +389,34 @@ def run_transfer(opts, files, log=print, progress=None, cancel_event=None, pause
             target, existing = resolve_target(final_dir, file_path)
             if target is None:
                 summary.skipped += 1
-                log(f"[SKIP] {name} already in {existing.parent}")
+                if mode == "move" and opts.delete_duplicates:
+                    if files_equal_full(file_path, existing):
+                        try:
+                            remove_source(file_path)
+                            summary.duplicates_deleted += 1
+                            log(f"[DEL-DUP] {name} already in {existing.parent}; removed from card")
+                        except OSError as e:
+                            if is_write_protect_error(e):
+                                card_turned_read_only(e)
+                            else:
+                                raise
+                    else:
+                        log(f"[SKIP] {name}: library copy differs on full check; kept on card")
+                else:
+                    log(f"[SKIP] {name} already in {existing.parent}")
             else:
-                transfer_file(file_path, target, opts.mode)
+                try:
+                    transfer_file(file_path, target, mode)
+                    log(f"[{'MOVE' if mode == 'move' else 'COPY'}] {name} -> {target}")
+                except CardDeleteError as e:
+                    summary.left_on_card += 1
+                    if is_write_protect_error(e.cause):
+                        log(f"[COPY] {name} -> {target}")
+                        card_turned_read_only(e.cause)
+                    else:
+                        log(f"[WARN] {name}: {e}")
                 summary.processed += 1
                 summary.bytes_done += size
-                log(f"[{verb}] {name} -> {target}")
         except Exception as e:  # keep going with the remaining files
             summary.errors += 1
             log(f"[ERROR] {name}: {e}")
@@ -637,6 +694,7 @@ class SDMoverApp:
         self.video_extra_var = tk.StringVar()
         self.organize_date_var = tk.BooleanVar(value=True)
         self.eject_after_var = tk.BooleanVar(value=False)
+        self.delete_dups_var = tk.BooleanVar(value=False)
         self.run_bg_var = tk.BooleanVar(value=True)
         self.autostart_var = tk.BooleanVar(value=autostart_path().exists())
         self.status_var = tk.StringVar(value="Ready.")
@@ -646,6 +704,7 @@ class SDMoverApp:
 
         self.load_config()
         self.refresh_drives()
+        self.update_mode_widgets()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         if IS_MAC:
@@ -726,8 +785,13 @@ class SDMoverApp:
         mode_row = ttk.Frame(opts)
         mode_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
         ttk.Label(mode_row, text="Mode:").pack(side="left")
-        ttk.Radiobutton(mode_row, text="Move (clear the card)", variable=self.op_mode_var, value="move").pack(side="left", padx=(8, 0))
-        ttk.Radiobutton(mode_row, text="Copy (keep files on card)", variable=self.op_mode_var, value="copy").pack(side="left", padx=(12, 0))
+        ttk.Radiobutton(mode_row, text="Move (clear the card)", variable=self.op_mode_var, value="move",
+                        command=self.update_mode_widgets).pack(side="left", padx=(8, 0))
+        ttk.Radiobutton(mode_row, text="Copy (keep files on card)", variable=self.op_mode_var, value="copy",
+                        command=self.update_mode_widgets).pack(side="left", padx=(12, 0))
+        self.delete_dups_check = ttk.Checkbutton(
+            mode_row, text="Also delete card files already in library", variable=self.delete_dups_var)
+        self.delete_dups_check.pack(side="left", padx=(20, 0))
         bg_text = "Minimize to tray when closed" if TRAY_OK else "Keep running when closed"
         toggles = [
             ("Sort into date folders (YYYY.MM.x/YYYY.MM.DD)", self.organize_date_var, None),
@@ -775,6 +839,7 @@ class SDMoverApp:
         self.other_enable_var.set(data.get("move_other", False))
         self.organize_date_var.set(data.get("organize_by_date", True))
         self.eject_after_var.set(data.get("eject_after_copy", False))
+        self.delete_dups_var.set(data.get("delete_duplicates", False))
         self.raw_extra_var.set(data.get("raw_extra_extensions", ""))
         self.image_extra_var.set(data.get("image_extra_extensions", ""))
         self.video_extra_var.set(data.get("video_extra_extensions", ""))
@@ -795,6 +860,7 @@ class SDMoverApp:
             "move_other": self.other_enable_var.get(),
             "organize_by_date": self.organize_date_var.get(),
             "eject_after_copy": self.eject_after_var.get(),
+            "delete_duplicates": self.delete_dups_var.get(),
             "raw_extra_extensions": self.raw_extra_var.get(),
             "image_extra_extensions": self.image_extra_var.get(),
             "video_extra_extensions": self.video_extra_var.get(),
@@ -972,7 +1038,11 @@ class SDMoverApp:
             raw_exts=RAW_EXTS | parse_extensions(self.raw_extra_var.get()),
             image_exts=IMAGE_EXTS | parse_extensions(self.image_extra_var.get()),
             video_exts=VIDEO_EXTS | parse_extensions(self.video_extra_var.get()),
+            delete_duplicates=self.delete_dups_var.get(),
         )
+
+    def update_mode_widgets(self):
+        self.delete_dups_check.config(state="normal" if self.op_mode_var.get() == "move" else "disabled")
 
     def start_operation(self):
         if self.busy:
@@ -1144,10 +1214,18 @@ class SDMoverApp:
         state = "Stopped" if summary.cancelled else "Done"
         past = "Moved" if verb == "Moving" else "Copied"
         line = (f"{state}. {past}: {summary.processed} ({format_bytes(summary.bytes_done)}), "
-                f"skipped: {summary.skipped}, errors: {summary.errors}")
+                f"already in library: {summary.skipped}, errors: {summary.errors}")
+        if summary.duplicates_deleted:
+            line += f", duplicates removed from card: {summary.duplicates_deleted}"
         self.log(f"--- {line} ---")
         self.status_var.set(line)
         message = f"{line}"
+        if summary.write_protected:
+            message += ("\n\nThe card is write-protected, so files were copied but not removed from it. "
+                        "Check the LOCK switch on the card, re-insert it, and run Move again with "
+                        "\"Also delete card files already in library\" to clear them.")
+        elif summary.left_on_card:
+            message += f"\n\n{summary.left_on_card} file(s) were copied but could not be removed from the card."
         if eject_note:
             message += f"\n\n{eject_note}"
         if summary.errors:
