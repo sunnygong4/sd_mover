@@ -107,3 +107,113 @@ def test_validate_paths(tmp_path):
 def test_list_volumes_does_not_crash():
     vols = m.list_volumes()
     assert all(v.path and v.display for v in vols)
+
+
+def test_move_clears_camera_protect_flag(tmp_path):
+    import stat
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    f = make(src / "PROTECTED.CR3", b"keep me")
+    os.chmod(f, stat.S_IREAD)  # what a camera's "Protect image" does
+    o = opts(src, dest, mode="move", organize=False)
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert (s.processed, s.errors) == (1, 0)
+    assert not f.exists() and (dest / "PROTECTED.CR3").read_bytes() == b"keep me"
+
+
+def test_check_writable_and_error_text(tmp_path):
+    ok, err = m.check_writable(tmp_path)
+    assert ok and err is None and not list(tmp_path.iterdir())
+    e = OSError(30, "Read-only file system")
+    e.errno = 30
+    assert m.is_write_protect_error(e)
+    assert "LOCK" in m.describe_os_error(e)
+
+
+def test_pause_waits_then_resumes(tmp_path):
+    import time
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    for i in range(3):
+        make(src / f"{i}.jpg", str(i).encode())
+    o = opts(src, dest, organize=False)
+    pause = threading.Event()
+    pause.set()
+    result = {}
+    t = threading.Thread(target=lambda: result.update(s=m.run_transfer(
+        o, m.scan_source(o), log=lambda *_: None, pause_event=pause)))
+    t.start()
+    time.sleep(0.4)
+    assert t.is_alive() and not dest.exists()  # nothing copied while paused
+    pause.clear()
+    t.join(5)
+    assert result["s"].processed == 3
+
+
+def test_stop_while_paused(tmp_path):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    make(src / "a.jpg", b"a")
+    o = opts(src, dest, organize=False)
+    pause, cancel = threading.Event(), threading.Event()
+    pause.set()
+    t = threading.Timer(0.3, cancel.set)
+    t.start()
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None, cancel_event=cancel, pause_event=pause)
+    assert s.cancelled and s.processed == 0
+
+
+def test_move_deletes_duplicates_only_when_enabled(tmp_path):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    dup = make(src / "dup.cr3", b"same bytes")
+    make(dest / "dup.cr3", b"same bytes")
+    o = opts(src, dest, mode="move", organize=False)
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert dup.exists() and s.duplicates_deleted == 0  # off by default
+    o.delete_duplicates = True
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert not dup.exists() and s.duplicates_deleted == 1
+    assert (dest / "dup.cr3").read_bytes() == b"same bytes"
+
+
+def test_delete_duplicates_never_in_copy_mode(tmp_path):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    dup = make(src / "dup.cr3", b"same")
+    make(dest / "dup.cr3", b"same")
+    o = opts(src, dest, mode="copy", organize=False, delete_duplicates=True)
+    m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert dup.exists()
+
+
+def test_duplicate_kept_if_full_compare_differs(tmp_path, monkeypatch):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    f = make(src / "x.cr3", b"AAAA")
+    make(dest / "x.cr3", b"AAAA")
+    monkeypatch.setattr(m, "files_equal_full", lambda a, b: False)
+    o = opts(src, dest, mode="move", organize=False, delete_duplicates=True)
+    s = m.run_transfer(o, m.scan_source(o), log=lambda *_: None)
+    assert f.exists() and s.duplicates_deleted == 0
+
+
+def test_write_protected_card_switches_to_copy(tmp_path, monkeypatch):
+    src, dest = tmp_path / "card", tmp_path / "lib"
+    for i in range(4):
+        make(src / f"{i}.jpg", str(i).encode())
+    calls = []
+
+    def locked(path):
+        calls.append(path)
+        e = OSError(13, "The media is write protected")
+        e.errno = errno.EROFS
+        raise e
+
+    import errno
+
+    def no_rename(*a):  # card and library are different drives in real life
+        raise OSError("cross-device")
+    monkeypatch.setattr(m.os, "rename", no_rename)
+    monkeypatch.setattr(m, "remove_source", locked)
+    logs = []
+    o = opts(src, dest, mode="move", organize=False)
+    s = m.run_transfer(o, m.scan_source(o), log=logs.append)
+    assert (s.processed, s.errors, s.left_on_card) == (4, 0, 1)
+    assert s.write_protected and len(calls) == 1  # stopped trying to delete after the first refusal
+    assert len(list(dest.iterdir())) == 4 and len(list(src.iterdir())) == 4
+    assert sum("write-protected" in l for l in logs) == 1
