@@ -1222,8 +1222,8 @@ class SDMoverApp:
         message = f"{line}"
         if summary.write_protected:
             message += ("\n\nThe card is write-protected, so files were copied but not removed from it. "
-                        "Check the LOCK switch on the card, re-insert it, and run Move again with "
-                        "\"Also delete card files already in library\" to clear them.")
+                        "Check the LOCK switch on the card, re-insert it, and run Cut (Move) again with "
+                        "\"Cut: also delete card files that are already in the destination\" ticked to clear them.")
         elif summary.left_on_card:
             message += f"\n\n{summary.left_on_card} file(s) were copied but could not be removed from the card."
         if eject_note:
